@@ -43,6 +43,19 @@ function withUsageLimits(
   return usageLimits ? { ...rest, usageLimits } : rest;
 }
 
+function usageAccountChanged(
+  previous: ServerProvider["auth"],
+  next: ServerProvider["auth"],
+): boolean {
+  const differs = (a: string | undefined, b: string | undefined) =>
+    a !== undefined && b !== undefined && a !== b;
+  return (
+    (previous.status === "authenticated" && next.status !== "authenticated") ||
+    differs(previous.email?.toLowerCase(), next.email?.toLowerCase()) ||
+    (next.workspaceId !== undefined && next.workspaceId !== previous.workspaceId)
+  );
+}
+
 const FAILED_CHECK_RECHECK_DELAY = "30 seconds";
 
 /**
@@ -107,19 +120,25 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
         return [null, state] as const;
       }
       // Enrichment must not revert usage updates newer than its input snapshot.
-      const merged = withUsageLimits(
-        state.usageAuthLabel === undefined
-          ? nextSnapshot
-          : {
+      const accountChanged = usageAccountChanged(state.snapshot.auth, nextSnapshot.auth);
+      const labeledSnapshot =
+        !accountChanged && state.usageAuthLabel !== undefined
+          ? {
               ...nextSnapshot,
               auth: { ...nextSnapshot.auth, label: state.usageAuthLabel ?? undefined },
-            },
-        state.snapshot.usageLimits,
+            }
+          : nextSnapshot;
+      const merged = withUsageLimits(
+        labeledSnapshot,
+        accountChanged ? nextSnapshot.usageLimits : state.snapshot.usageLimits,
       );
       if (Equal.equals(state.snapshot, merged)) {
         return [null, state] as const;
       }
-      return [merged, { ...state, snapshot: merged }] as const;
+      return [
+        merged,
+        { ...state, snapshot: merged, ...(accountChanged ? { usageAuthLabel: undefined } : {}) },
+      ] as const;
     });
     if (snapshotToPublish === null) {
       return;
@@ -210,12 +229,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
           : state.enrichmentGeneration;
         // Failed reads retain limits only for the same account and original workspace.
         const previous = state.snapshot.auth;
-        const differs = (a: string | undefined, b: string | undefined) =>
-          a !== undefined && b !== undefined && a !== b;
-        const switchedAccount =
-          differs(probedSnapshot.auth.email?.toLowerCase(), previous.email?.toLowerCase()) ||
-          (probedSnapshot.auth.workspaceId !== undefined &&
-            probedSnapshot.auth.workspaceId !== previous.workspaceId);
+        const switchedAccount = usageAccountChanged(previous, probedSnapshot.auth);
         const usageLimits = switchedAccount
           ? probedSnapshot.usageLimits
           : probedSnapshot.usageLimits === undefined &&

@@ -15,6 +15,7 @@ import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
+import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
@@ -196,6 +197,7 @@ interface AntigravityProviderOptions {
     EffectAcpErrors.AcpError | ProviderSetupError
   >;
   readonly supportsTextGeneration: Effect.Effect<boolean>;
+  readonly readUsageLimits?: Effect.Effect<NonNullable<ServerProvider["usageLimits"]>>;
   readonly maintenanceCapabilities?: ProviderMaintenanceCapabilities;
   readonly auth?: { readonly type: string; readonly label: string };
   /** Modes the last session advertised, saved because initialize alone does not report them. */
@@ -262,6 +264,14 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     draft: initialDraft,
     authRevision: 0,
   });
+  const usageLimitsCache = yield* Ref.make<
+    | {
+        readonly accountKey: string;
+        readonly checkedAtMs: number;
+        readonly usageLimits: NonNullable<ServerProvider["usageLimits"]>;
+      }
+    | undefined
+  >(undefined);
   // Skills from the registry's last scan of each folder. A folder without them stays pending so it is scanned.
   const discoveredSkills = new Map<string, ServerProvider["skills"]>();
   // Commands of folders whose draft entry a skill scan dropped, so later scans still report them.
@@ -371,6 +381,24 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       const stored = deferFailure && state.draft.status === "ready" ? state : checked;
       return [checked, stored === state ? Option.none() : Option.some(stored)];
     });
+    if (
+      options.readUsageLimits &&
+      initialized !== undefined &&
+      next.draft.auth.status === "authenticated"
+    ) {
+      const accountKey =
+        next.draft.auth.email?.toLowerCase() ?? next.draft.auth.workspaceId ?? "authenticated";
+      const now = DateTime.toEpochMillis(yield* DateTime.now);
+      const cached = yield* Ref.get(usageLimitsCache);
+      const usageLimits =
+        cached?.accountKey === accountKey && now - cached.checkedAtMs < 5 * 60_000
+          ? cached.usageLimits
+          : yield* options.readUsageLimits;
+      if (cached?.usageLimits !== usageLimits || cached?.accountKey !== accountKey) {
+        yield* Ref.set(usageLimitsCache, { accountKey, checkedAtMs: now, usageLimits });
+      }
+      return yield* options.stampIdentity({ ...next.draft, usageLimits });
+    }
     return yield* options.stampIdentity(next.draft);
   });
 
@@ -521,29 +549,33 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
 
   const clearAccountMetadata = Effect.fn("AntigravityProvider.clearAccountMetadata")(function* () {
     if (!settings.enabled) return;
+    yield* Ref.set(usageLimitsCache, undefined);
     const updatedAt = DateTime.formatIso(yield* DateTime.now);
-    const previousModes = yield* SubscriptionRef.modify(metadata, (state) => [
-      state.draft.supportedRuntimeModes,
-      {
-        authRevision: state.authRevision + 1,
-        draft: {
-          ...state.draft,
-          auth: {
-            status: "unauthenticated",
-            ...(usesCredentials ? options.auth : {}),
+    const previousModes = yield* SubscriptionRef.modify(metadata, (state) => {
+      const { usageLimits: _usageLimits, ...draft } = state.draft;
+      return [
+        state.draft.supportedRuntimeModes,
+        {
+          authRevision: state.authRevision + 1,
+          draft: {
+            ...draft,
+            auth: {
+              status: "unauthenticated",
+              ...(usesCredentials ? options.auth : {}),
+            },
+            status: "warning",
+            message: signInMessage,
+            checkedAt: updatedAt,
+            models: [],
+            slashCommands: [],
+            skills: [],
+            workspaceSnapshots: [],
+            supportedRuntimeModes: RUNTIME_MODES_WITHOUT_AUTO,
+            supportsTextGeneration: false,
           },
-          status: "warning",
-          message: signInMessage,
-          checkedAt: updatedAt,
-          models: [],
-          slashCommands: [],
-          skills: [],
-          workspaceSnapshots: [],
-          supportedRuntimeModes: RUNTIME_MODES_WITHOUT_AUTO,
-          supportsTextGeneration: false,
-        },
-      } satisfies AntigravityProviderState,
-    ]);
+        } satisfies AntigravityProviderState,
+      ] as const;
+    });
     yield* rememberRuntimeModes(previousModes, RUNTIME_MODES_WITHOUT_AUTO);
     discoveredSkills.clear();
     workspaceCommands.clear();
